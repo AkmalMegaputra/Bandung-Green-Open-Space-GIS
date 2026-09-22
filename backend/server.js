@@ -1,284 +1,355 @@
-// backend/server.js - Updated untuk serverless environment
+// backend/server.js
 const express = require('express');
 const mongoose = require('mongoose');
 const cors = require('cors');
 const dotenv = require('dotenv');
+
 const kecamatanRoutes = require('./Routes/kecamatan');
 const rthKecamatanRoutes = require('./Routes/rthKecamatan');
 const authRoutes = require('./Routes/auth');
 const adminRoutes = require('./Routes/admin');
 
-// Load environment variables
 dotenv.config();
 
 const app = express();
 
-// CORS configuration
-app.use(cors({
-    origin: process.env.NODE_ENV === 'production'
-        ? 'https://www.bandung-rth.my.id'
-        : ['http://localhost:3000', 'http://localhost:5173', 'http://127.0.0.1:3000', 'http://127.0.0.1:5173'],
-    methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS', 'PATCH'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'Accept'],
-    exposedHeaders: ['Content-Range', 'X-Content-Range'],
-    credentials: false,
-    maxAge: 86400
-}));
+/*
+|--------------------------------------------------------------------------
+| CORS configuration
+|--------------------------------------------------------------------------
+*/
 
-// Add CORS headers middleware
-app.use((req, res, next) => {
-    const allowedOrigins = process.env.NODE_ENV === 'production'
-        ? ['https://www.bandung-rth.my.id']
-        : ['http://localhost:3000', 'http://localhost:5173', 'http://127.0.0.1:3000', 'http://127.0.0.1:5173'];
+const localOrigins = [
+  'http://localhost:3000',
+  'http://localhost:5173',
+  'http://127.0.0.1:3000',
+  'http://127.0.0.1:5173'
+];
 
-    const origin = req.headers.origin;
-    if (allowedOrigins.includes(origin)) {
-        res.header('Access-Control-Allow-Origin', origin);
+// Bisa diisi dari Environment Variables Vercel.
+// Pisahkan dengan koma apabila ada lebih dari satu domain.
+const environmentOrigins = (process.env.CORS_ORIGINS || '')
+  .split(',')
+  .map((origin) => origin.trim())
+  .filter(Boolean);
+
+const allowedOrigins = new Set([
+  ...localOrigins,
+
+  // Domain production frontend Vercel
+  'https://website-sig-blue.vercel.app',
+
+  // Domain yang dimasukkan melalui Environment Variables
+  ...environmentOrigins
+]);
+
+// Mengizinkan preview deployment milik project Vercel kamu.
+const vercelPreviewPattern =
+  /^https:\/\/website-sig-[a-z0-9-]+-cakeoats-projects\.vercel\.app$/i;
+
+const corsOptions = {
+  origin(origin, callback) {
+    // Request tanpa Origin, seperti Postman, curl, atau server-to-server.
+    if (!origin) {
+      return callback(null, true);
     }
 
-    res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS, PATCH');
-    res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With, Accept');
-    res.header('Access-Control-Allow-Credentials', 'false');
-    res.header('Access-Control-Expose-Headers', 'Content-Range, X-Content-Range');
+    const isAllowed =
+      allowedOrigins.has(origin) ||
+      vercelPreviewPattern.test(origin);
 
-    // Handle preflight requests
-    if (req.method === 'OPTIONS') {
-        return res.status(200).end();
+    if (isAllowed) {
+      return callback(null, true);
     }
-    next();
-});
-// Middleware
-app.use(express.json());
 
-// MongoDB connection options
+    console.warn(`CORS rejected origin: ${origin}`);
+
+    return callback(
+      new Error(`Origin ${origin} is not allowed by CORS`)
+    );
+  },
+
+  methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
+
+  allowedHeaders: [
+    'Content-Type',
+    'Authorization',
+    'X-Requested-With',
+    'Accept'
+  ],
+
+  exposedHeaders: [
+    'Content-Range',
+    'X-Content-Range'
+  ],
+
+  credentials: false,
+  maxAge: 86400,
+  optionsSuccessStatus: 204
+};
+
+// Cukup satu middleware CORS.
+// Tidak perlu middleware res.header() manual lagi.
+app.use(cors(corsOptions));
+
+/*
+|--------------------------------------------------------------------------
+| General middleware
+|--------------------------------------------------------------------------
+*/
+
+app.use(express.json({ limit: '10mb' }));
+app.use(express.urlencoded({ extended: true, limit: '10mb' }));
+
+/*
+|--------------------------------------------------------------------------
+| MongoDB connection
+|--------------------------------------------------------------------------
+*/
+
+let mongoConnectionPromise = null;
+
 const mongoOptions = {
-    useNewUrlParser: true,
-    useUnifiedTopology: true,
-    serverSelectionTimeoutMS: 30000,
-    socketTimeoutMS: 45000,
-    connectTimeoutMS: 30000,
-    maxPoolSize: 10,
-    minPoolSize: 0,
-    retryWrites: true,
-    w: 'majority',
-    family: 4,
-    appName: 'bandung-gis-backend'
+  // Database dipilih melalui option ini.
+  // Jadi MONGO_URI tidak perlu dimodifikasi secara manual.
+  dbName: 'bandung-gis',
+
+  serverSelectionTimeoutMS: 10000,
+  connectTimeoutMS: 10000,
+  socketTimeoutMS: 45000,
+
+  maxPoolSize: 10,
+  minPoolSize: 0,
+
+  retryWrites: true,
+  w: 'majority'
 };
 
-// Connect to MongoDB with retry logic
-const connectWithRetry = async () => {
-    try {
-        if (!process.env.MONGO_URI) {
-            throw new Error('MONGO_URI environment variable is not set');
-        }
+const connectToMongoDB = async () => {
+  if (!process.env.MONGO_URI) {
+    throw new Error('MONGO_URI environment variable is not set');
+  }
 
-        // Force close any existing connection and wait
-        if (mongoose.connection.readyState !== 0) {
-            console.log('Closing existing connection...');
-            await mongoose.connection.close();
-            // Wait longer for the connection to fully close
-            await new Promise(resolve => setTimeout(resolve, 2000));
-        }
+  // Sudah terhubung.
+  if (mongoose.connection.readyState === 1) {
+    return mongoose.connection;
+  }
 
-        // Clear any existing connection and listeners
-        mongoose.connection.removeAllListeners();
-        mongoose.connection.on('error', (err) => {
-            console.error('MongoDB connection error:', err);
-        });
+  // Sedang melakukan koneksi, gunakan promise yang sama.
+  if (
+    mongoose.connection.readyState === 2 &&
+    mongoConnectionPromise
+  ) {
+    await mongoConnectionPromise;
+    return mongoose.connection;
+  }
 
-        // Create new connection with explicit database name
-        const baseUri = process.env.MONGO_URI;
-        const uri = baseUri.endsWith('/')
-            ? `${baseUri}bandung-gis`
-            : `${baseUri}/bandung-gis`;
+  console.log('Connecting to MongoDB...');
 
-        console.log('Connecting to MongoDB...', uri);
+  mongoConnectionPromise = mongoose.connect(
+    process.env.MONGO_URI,
+    mongoOptions
+  );
 
-        // Disconnect first to ensure clean state
-        await mongoose.disconnect();
+  try {
+    await mongoConnectionPromise;
 
-        // Create new connection
-        await mongoose.connect(uri, {
-            ...mongoOptions,
-            serverSelectionTimeoutMS: 5000, // Shorter timeout for faster failure
-            connectTimeoutMS: 5000
-        });
+    console.log('MongoDB connected successfully');
+    console.log(
+      'MongoDB database:',
+      mongoose.connection.db?.databaseName
+    );
 
-        // Wait for connection to be ready
-        if (mongoose.connection.readyState !== 1) {
-            await new Promise((resolve, reject) => {
-                const timeout = setTimeout(() => {
-                    reject(new Error('Connection timeout'));
-                }, 5000);
-
-                mongoose.connection.once('connected', () => {
-                    clearTimeout(timeout);
-                    resolve();
-                });
-
-                mongoose.connection.once('error', (err) => {
-                    clearTimeout(timeout);
-                    reject(err);
-                });
-            });
-        }
-
-        // Verify database name
-        const dbName = mongoose.connection.db.databaseName;
-        console.log('Connected to MongoDB database:', dbName);
-
-        if (dbName !== 'bandung-gis') {
-            throw new Error(`Connected to wrong database: ${dbName}. Expected: bandung-gis`);
-        }
-
-        console.log('MongoDB connected successfully to bandung-gis database');
-
-        // Verify connection with ping
-        try {
-            const pingResult = await mongoose.connection.db.admin().ping();
-            console.log('MongoDB ping successful:', pingResult);
-        } catch (pingError) {
-            console.error('Ping failed:', pingError);
-            throw new Error('Connection verification failed');
-        }
-
-        return true;
-    } catch (err) {
-        console.error('MongoDB connection error:', err);
-        // Ensure we're disconnected on error
-        try {
-            await mongoose.disconnect();
-        } catch (disconnectErr) {
-            console.error('Error disconnecting:', disconnectErr);
-        }
-        throw err;
-    }
+    return mongoose.connection;
+  } catch (error) {
+    mongoConnectionPromise = null;
+    console.error('MongoDB connection failed:', error.message);
+    throw error;
+  }
 };
 
-// Middleware to ensure MongoDB connection
-const ensureMongoConnection = async (req, res, next) => {
-    try {
-        // Always try to connect in serverless environment
-        console.log('Current connection state:', mongoose.connection.readyState);
-        if (mongoose.connection.readyState !== 1) {
-            await connectWithRetry();
-        }
-        next();
-    } catch (error) {
-        console.error('MongoDB connection middleware error:', error);
-        res.status(500).json({
-            success: false,
-            message: 'Database connection failed',
-            error: error.message,
-            state: mongoose.connection.readyState,
-            timestamp: new Date().toISOString()
-        });
-    }
-};
+mongoose.connection.on('connected', () => {
+  console.log('Mongoose connection connected');
+});
 
-// Apply the middleware to all routes
-app.use(ensureMongoConnection);
+mongoose.connection.on('disconnected', () => {
+  console.warn('Mongoose connection disconnected');
+  mongoConnectionPromise = null;
+});
 
-// Health check endpoint
+mongoose.connection.on('error', (error) => {
+  console.error('Mongoose connection error:', error.message);
+});
+
+/*
+|--------------------------------------------------------------------------
+| Public diagnostic routes
+|--------------------------------------------------------------------------
+*/
+
+// Endpoint ini tidak memerlukan koneksi database.
+app.get('/', (req, res) => {
+  res.status(200).json({
+    success: true,
+    message: 'API SIG Ruang Terbuka Hijau Bandung berjalan',
+    timestamp: new Date().toISOString()
+  });
+});
+
+// Health endpoint tetap bisa dibuka walaupun MongoDB sedang bermasalah.
 app.get('/health', (req, res) => {
-    const dbState = mongoose.connection.readyState;
-    const dbStatus = dbState === 1 ? 'connected' : 'disconnected';
-    const dbName = mongoose.connection.db?.databaseName || 'unknown';
+  const stateMap = {
+    0: 'disconnected',
+    1: 'connected',
+    2: 'connecting',
+    3: 'disconnecting'
+  };
+
+  const currentState = mongoose.connection.readyState;
+
+  res.status(200).json({
+    success: true,
+    status: 'ok',
+    database: {
+      status: stateMap[currentState] || 'unknown',
+      readyState: currentState,
+      name: mongoose.connection.db?.databaseName || 'unknown'
+    },
+    timestamp: new Date().toISOString()
+  });
+});
+
+// Endpoint khusus untuk menguji koneksi MongoDB.
+app.get('/testconnection', async (req, res) => {
+  try {
+    await connectToMongoDB();
+
+    const pingResult =
+      await mongoose.connection.db.admin().ping();
 
     res.status(200).json({
-        status: 'ok',
-        database: {
-            status: dbStatus,
-            name: dbName
-        },
-        timestamp: new Date().toISOString()
+      success: true,
+      message: 'MongoDB connection successful',
+      connection: {
+        status: 'connected',
+        readyState: mongoose.connection.readyState,
+        host: mongoose.connection.host,
+        port: mongoose.connection.port,
+        database: mongoose.connection.db.databaseName,
+        ping: pingResult
+      },
+      timestamp: new Date().toISOString()
     });
+  } catch (error) {
+    res.status(500).json({
+      success: false,
+      message: 'Database connection failed',
+      error: error.message,
+      readyState: mongoose.connection.readyState,
+      timestamp: new Date().toISOString()
+    });
+  }
 });
 
-// Test MongoDB connection endpoint
-app.get('/testconnection', async (req, res) => {
-    try {
-        // Force a new connection attempt
-        console.log('Testing connection...');
-        await connectWithRetry();
+/*
+|--------------------------------------------------------------------------
+| Database middleware
+|--------------------------------------------------------------------------
+*/
 
-        // Check current connection state
-        const currentState = mongoose.connection.readyState;
-        const stateMap = {
-            0: 'disconnected',
-            1: 'connected',
-            2: 'connecting',
-            3: 'disconnecting'
-        };
+const ensureMongoConnection = async (req, res, next) => {
+  try {
+    await connectToMongoDB();
+    next();
+  } catch (error) {
+    console.error(
+      'Database middleware error:',
+      error.message
+    );
 
-        // Get connection details
-        const connectionDetails = {
-            state: stateMap[currentState] || 'unknown',
-            host: mongoose.connection.host,
-            name: mongoose.connection.name,
-            port: mongoose.connection.port,
-            ping: 'success', // If we got here, ping was successful
-            uri: process.env.MONGO_URI ? 'configured' : 'not configured',
-            readyState: currentState,
-            database: mongoose.connection.db.databaseName
-        };
+    res.status(503).json({
+      success: false,
+      message: 'Database connection failed',
+      error: error.message,
+      readyState: mongoose.connection.readyState,
+      timestamp: new Date().toISOString()
+    });
+  }
+};
 
-        res.status(200).json({
-            success: true,
-            message: 'Connection test completed',
-            connection: connectionDetails,
-            timestamp: new Date().toISOString()
-        });
-    } catch (error) {
-        console.error('Connection test error:', error);
-        res.status(500).json({
-            success: false,
-            message: 'Connection test failed',
-            error: error.message,
-            state: mongoose.connection.readyState,
-            timestamp: new Date().toISOString()
-        });
-    }
-});
+// Semua route di bawah ini membutuhkan database.
+app.use(ensureMongoConnection);
 
-// Routes
-app.get('/', (req, res) => {
-    res.send('API untuk SIG Ruang Terbuka Hijau Bandung berjalan');
-});
+/*
+|--------------------------------------------------------------------------
+| Application routes
+|--------------------------------------------------------------------------
+*/
 
-// Existing routes
 app.use('/api/kecamatan', kecamatanRoutes);
 app.use('/api/rth-kecamatan', rthKecamatanRoutes);
-
-// Auth routes
 app.use('/api/auth', authRoutes);
-
-// Admin routes
 app.use('/api/admin', adminRoutes);
 
-// Error handling middleware
+/*
+|--------------------------------------------------------------------------
+| 404 handler
+|--------------------------------------------------------------------------
+*/
+
+app.use((req, res) => {
+  res.status(404).json({
+    success: false,
+    message: 'Route not found',
+    path: req.originalUrl
+  });
+});
+
+/*
+|--------------------------------------------------------------------------
+| Error handler
+|--------------------------------------------------------------------------
+*/
+
 app.use((err, req, res, next) => {
-    console.error('Error:', err);
-    res.status(err.status || 500).json({
-        success: false,
-        message: err.message || 'Something went wrong!',
-        error: process.env.NODE_ENV === 'development' ? err : {}
-    });
+  if (res.headersSent) {
+    return next(err);
+  }
+
+  console.error('Application error:', err);
+
+  const isCorsError =
+    err.message &&
+    err.message.includes('is not allowed by CORS');
+
+  const statusCode = isCorsError
+    ? 403
+    : err.status || err.statusCode || 500;
+
+  res.status(statusCode).json({
+    success: false,
+    message: err.message || 'Something went wrong',
+    error:
+      process.env.NODE_ENV === 'development'
+        ? err.stack
+        : undefined
+  });
 });
 
-// 404 handler
-app.use('*', (req, res) => {
-    res.status(404).json({
-        success: false,
-        message: 'Route not found'
-    });
-});
+/*
+|--------------------------------------------------------------------------
+| Local server
+|--------------------------------------------------------------------------
+*/
 
-// Start server only if not in serverless environment
-if (process.env.NODE_ENV !== 'production') {
-    const PORT = process.env.PORT || 5000;
-    app.listen(PORT, () => console.log(`Server running on port ${PORT}`));
+// Saat dijalankan menggunakan "node server.js" di komputer lokal.
+if (require.main === module) {
+  const PORT = process.env.PORT || 5000;
+
+  app.listen(PORT, () => {
+    console.log(`Server running on port ${PORT}`);
+  });
 }
 
-// Export for serverless
+// Digunakan oleh Vercel/serverless function.
 module.exports = app;
