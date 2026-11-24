@@ -2,6 +2,14 @@ require('dotenv').config();
 const mongoose = require('mongoose');
 const Admin = require('../models/Admin');
 
+// Simple argument parser for CLI flags in the form of --key=value
+const args = process.argv.slice(2).reduce((acc, arg) => {
+    if (!arg.startsWith('--')) return acc;
+    const [key, value] = arg.replace(/^--/, '').split('=');
+    acc[key] = value ?? true;
+    return acc;
+}, {});
+
 // MongoDB connection options
 const mongoOptions = {
     useNewUrlParser: true,
@@ -84,12 +92,25 @@ async function createAdmin() {
         
         console.log('MongoDB connected successfully to bandung-gis database');
 
+        const username = (args.username || process.env.ADMIN_USERNAME || 'admin').toLowerCase();
+        const password = args.password || process.env.ADMIN_PASSWORD || 'admin12345';
+        const email = args.email || process.env.ADMIN_EMAIL || 'admin@example.com';
+        const role = (args.role || process.env.ADMIN_ROLE || 'super_admin').toLowerCase();
+
+        if (!password || password.length < 6) {
+            throw new Error('Password harus diisi dan minimal 6 karakter');
+        }
+
+        if (!['admin', 'super_admin'].includes(role)) {
+            throw new Error('Role harus bernilai "admin" atau "super_admin"');
+        }
+
         // Create admin user
         const adminData = {
-            username: 'admin',
-            password: 'admin12345',
-            email: 'admin@example.com',
-            role: 'super_admin',
+            username,
+            password,
+            email,
+            role,
             isActive: true
         };
 
@@ -122,6 +143,9 @@ async function createAdmin() {
             isActive: admin.isActive,
             createdAt: admin.createdAt
         });
+
+        console.log('\nRun with custom credentials:');
+        console.log('npm run create-admin -- --username=john --password=Rahasia123 --email=john@example.com --role=admin');
 
     } catch (error) {
         console.error('Error:', error);

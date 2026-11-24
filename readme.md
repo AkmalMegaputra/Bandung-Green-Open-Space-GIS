@@ -48,3 +48,22 @@ Website Live: https://www.bandung-rth.my.id/ <br>
 Developer: Akmal Azzary Megaputra <br>
 Institution: Universitas Padjadjaran
 <br>
+
+<h2>👤 Menambahkan Akun Admin</h2>
+
+<h3>1) Buat super admin cepat lewat skrip</h3>
+
+<ol>
+<li>Pastikan variabel <code>MONGO_URI</code> sudah diset (mis. ke connection string Atlas).</li>
+<li>Jalankan: <code>MONGO_URI="&lt;mongo-connection&gt;" npm run create-admin -- --username=admin --password=Rahasia123 --email=admin@example.com --role=super_admin</code></li>
+<li>Skrip akan membuat atau memperbarui akun sesuai kredensial yang kamu berikan.</li>
+</ol>
+
+<h3>2) Tambah admin baru via Postman</h3>
+
+<ol>
+<li><strong>Login</strong> ke endpoint <code>POST /api/auth/login</code> dengan body JSON: <code>{ "username": "&lt;super-admin&gt;", "password": "&lt;password&gt;" }</code>.</li>
+<li>Salin token JWT dari respons.</li>
+<li><strong>Buat admin</strong> ke endpoint <code>POST /api/auth/create-admin</code> dengan Header <code>Authorization: Bearer &lt;token&gt;</code> dan body JSON:<br><code>{ "username": "operator1", "password": "Rahasia123", "email": "operator1@example.com", "role": "admin" }</code></li>
+<li>Respons <code>201</code> akan mengembalikan data akun baru yang siap dipakai untuk login.</li>
+</ol>
